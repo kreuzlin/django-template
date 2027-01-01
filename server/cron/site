@@ -1,0 +1,11 @@
+# The jobs of the site (docs/deployment.md, section 6), as {{PROJECT_SLUG}}-run. Installed by
+# server/setup.sh as /etc/cron.d/{{PROJECT_SLUG}}. Times: the time zone of the server.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+# Database dump before the UpCloud backup, nightly 02:00
+0 2 * * * {{PROJECT_SLUG}}-run /usr/local/lib/{{PROJECT_SLUG}}/backup.sh 2>&1 | logger -t {{PROJECT_SLUG}}-backup
+# Automatic deploy of new app images, every minute
+* * * * * {{PROJECT_SLUG}}-run /usr/local/lib/{{PROJECT_SLUG}}/auto-update.sh web 2>&1 | logger -t {{PROJECT_SLUG}}-update
+# All images incl. caddy and postgres, daily 05:30 (after a possible reboot)
+30 5 * * * {{PROJECT_SLUG}}-run /usr/local/lib/{{PROJECT_SLUG}}/auto-update.sh 2>&1 | logger -t {{PROJECT_SLUG}}-update

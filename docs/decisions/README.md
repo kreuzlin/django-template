@@ -6,7 +6,7 @@ marks the old one as "superseded by".
 
 Template: [`0000-template.md`](0000-template.md). The ADRs below come from
 the project template; set their date when creating a project and add
-project-specific ones from 0009 on.
+project-specific ones from 0010 on.
 
 | No.  | Title                                                                  | Status   |
 |------|------------------------------------------------------------------------|----------|
@@ -18,3 +18,4 @@ project-specific ones from 0009 on.
 | 0006 | [Build images in GitHub Actions](0006-build-images-in-github-actions.md) | accepted |
 | 0007 | [Secrets only in .env](0007-secrets-in-env.md)                         | accepted |
 | 0008 | [Backups with UpCloud's backup service](0008-backups-with-upcloud.md) | accepted |
+| 0009 | [Code and machine apart](0009-code-and-machine-apart.md)             | accepted |

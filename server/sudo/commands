@@ -1,0 +1,9 @@
+# The fixed commands of claude on this server, one by one: these arguments and no
+# others, as {{PROJECT_SLUG}}-run, never as root. Installed as /etc/sudoers.d/{{PROJECT_SLUG}}.
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} status
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} update
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} rollback
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} restore-test
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} logs web
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} logs caddy
+claude ALL=({{PROJECT_SLUG}}-run) NOPASSWD: /usr/local/bin/{{PROJECT_SLUG}} logs db
