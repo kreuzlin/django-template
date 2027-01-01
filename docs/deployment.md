@@ -1,18 +1,43 @@
 # Deployment and operations
 
-How the production server runs {{LIVE_URL}}. Architecture and rationale:
-[`architecture.md`](architecture.md), ADRs 0005–0008. Placeholders in
-examples: `<server-ip>`, `<domain>`.
+How the production server runs {{LIVE_URL}}.
+Architecture and rationale: [`architecture.md`](architecture.md), ADRs 0005–0008
+and 0021. Placeholders in examples: `<domain>`.
 
 ## Overview
 
-- UpCloud server, Ubuntu 26.04 LTS, Docker Engine with the Compose plugin.
-- Repo checkout in `/srv/{{PROJECT_SLUG}}` (public repo, no credentials
-  needed). It provides `compose.prod.yaml`, `deploy/Caddyfile` and the
-  scripts; the app itself comes as an image from GHCR.
-- `.env` in `/srv/{{PROJECT_SLUG}}` holds all secrets (mode `600`, never
-  committed).
-- Containers: `db` (PostgreSQL 18), `web` (Gunicorn), `caddy` (HTTPS).
+**Code and machine are two things** (ADR 0009):
+
+| | Code: the site | Machine: what runs it |
+|---|---|---|
+| What | the image from GHCR, built by CI from `main` | everything in `server/`: Compose file, Caddyfile, scripts, jobs, SSH, accounts; also packages and settings |
+| How it gets there | by itself within a minute after CI (section 4) | `pam deploy {{PROJECT_SLUG}}`, approved by the maintainer (section 5) |
+| Who decides | the merge to `main` | the maintainer, for each change |
+
+On the server (UpCloud, Ubuntu 26.04 LTS, Docker Engine with the Compose
+plugin) there is no checkout of this repository:
+
+| Path | What |
+|---|---|
+| `/usr/local/lib/{{PROJECT_SLUG}}/` | Compose file, Caddyfile and scripts (`server/app/`), owned by root |
+| `/usr/local/bin/{{PROJECT_SLUG}}` | the fixed commands (section 4) |
+| `/etc/cron.d/{{PROJECT_SLUG}}`, `/etc/sudoers.d/{{PROJECT_SLUG}}` | the jobs and who may run the fixed commands |
+| `/etc/{{PROJECT_SLUG}}/env` | the settings and all secrets, for root and the service account only |
+| `/var/lib/{{PROJECT_SLUG}}/` | state: the pinned build, the versions that were live, the dumps in `backups/` |
+
+Containers: `db` (PostgreSQL 18), `web` (Gunicorn), `caddy` (HTTPS). None of
+them runs as root; all run without capabilities (Caddy keeps the one for the
+ports 80 and 443), with a read-only image and `no-new-privileges`, and mount
+nothing of the server but the Caddyfile.
+
+Accounts:
+
+| Account | For | Rights |
+|---|---|---|
+| `linard` | the maintainer | SSH key in the security chip of the Mac, a finger for every use; `sudo` |
+| `claude` | Claude Code | SSH key; reads logs, runs the fixed commands; no `sudo`, no Docker |
+| `{{PROJECT_SLUG}}-run` | the jobs and the containers | no login; the group `docker` |
+| `root` | `pam` | only with a certificate for a single approved command |
 
 ## 1. Server setup (once)
 
@@ -24,7 +49,7 @@ apt update && apt upgrade -y
 apt install -y ufw unattended-upgrades git ca-certificates curl
 # reboot if /var/run/reboot-required exists
 
-# Time zone (cron times below are Swiss time)
+# Time zone (cron times below are Zurich time)
 timedatectl set-timezone Europe/Zurich
 
 # Swap as a safety net (small servers have ~2 GB RAM)
@@ -35,34 +60,13 @@ echo "vm.swappiness=10" > /etc/sysctl.d/99-swappiness.conf && sysctl -p /etc/sys
 # Firewall
 ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw allow 443/udp
 ufw enable
-
-# Admin user with SSH key login (copies root's authorized_keys).
-# No password, so sudo without password – the docker group is
-# root-equivalent anyway.
-adduser --disabled-password --gecos "" deploy
-usermod -aG sudo deploy
-echo "deploy ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/deploy && chmod 440 /etc/sudoers.d/deploy
-rsync --archive --chown=deploy:deploy ~/.ssh /home/deploy
 ```
 
 Docker publishes ports past `ufw`; only Caddy publishes ports (80/443), so
 this is fine – never publish the database or `web`.
 
-SSH hardening: first check that `ssh deploy@<server-ip>` and `sudo -n true`
-work in a second session. Then create
-`/etc/ssh/sshd_config.d/00-hardening.conf` (the `00-` prefix matters: sshd
-uses the first value it reads, and `50-cloud-init.conf` may enable
-passwords), run `sshd -t && systemctl reload ssh` and verify with `sshd -T`:
-
-```
-PermitRootLogin no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-```
-
-From now on log in as `deploy`. Install Docker Engine from Docker's apt
-repository (docs.docker.com, "Install Docker Engine on Ubuntu"), then
-`usermod -aG docker deploy` and limit container log size in
+Install Docker Engine from Docker's apt repository (docs.docker.com, "Install
+Docker Engine on Ubuntu") and limit the size of the container logs in
 `/etc/docker/daemon.json`, then `systemctl restart docker`:
 
 ```json
@@ -71,6 +75,8 @@ repository (docs.docker.com, "Install Docker Engine on Ubuntu"), then
   "log-opts": {"max-size": "10m", "max-file": "5"}
 }
 ```
+
+The accounts and the SSH settings come with `server/setup.sh` (section 3).
 
 ## 2. DNS
 
@@ -90,16 +96,15 @@ dig +short <domain> AAAA @<authoritative-name-server>
 
 ## 3. First deployment
 
-As `deploy`:
+As root, once, with the keys of the new server's users in `server/access/`:
 
 ```bash
-sudo mkdir -p /srv/{{PROJECT_SLUG}} && sudo chown deploy:deploy /srv/{{PROJECT_SLUG}}
-git clone https://github.com/{{GITHUB_REPO}}.git /srv/{{PROJECT_SLUG}}
-cd /srv/{{PROJECT_SLUG}}
-cp .env.example .env && chmod 600 .env
+install -d -m 755 /etc/{{PROJECT_SLUG}}
+git clone https://github.com/{{GITHUB_REPO}}.git /root/{{PROJECT_SLUG}}
+install -m 640 /root/{{PROJECT_SLUG}}/.env.example /etc/{{PROJECT_SLUG}}/env
 ```
 
-Edit `.env` for production:
+Edit `/etc/{{PROJECT_SLUG}}/env` for production:
 
 | Variable | Value |
 |---|---|
@@ -112,12 +117,13 @@ Edit `.env` for production:
 | `ROBOTS_TAG` | `noindex, nofollow` (test phase), `all` when live |
 | `POSTGRES_PASSWORD` | new random password, same in `DATABASE_URL` |
 | `EMAIL_*`, `DEFAULT_FROM_EMAIL` | SMTP server and the website's own mailbox |
+| `DEPLOY_ALERT_RECIPIENTS` | who gets a mail when a deploy fails; empty = only the log |
 
 Secrets are entered on the server by the maintainer, never passed through
 chat, issues or the repo. Put passwords in **single quotes**
 (`EMAIL_HOST_PASSWORD='...'`): Docker Compose interpolates `$` in unquoted
 values. A password can be written without echoing it, e.g. with
-`read -rsp "Passwort: " PW` and a small script that updates `.env`.
+the script under "New secrets".
 
 **Before DNS points to the server**, test over plain HTTP on the IP: set
 `SITE_ADDRESS=:80`, leave `REDIRECT_ADDRESSES` empty and add the IP to
@@ -125,93 +131,278 @@ values. A password can be written without echoing it, e.g. with
 ACME challenge and can hit Let's Encrypt's rate limit for failed validations.
 Once the authoritative name servers answer with the new IP, set
 `SITE_ADDRESS=<domain>`, remove the IP from `ALLOWED_HOSTS` and recreate the
-containers (see "Changing `.env`"). Caddy obtains the certificate within
+containers (see "Changing the settings"). Caddy obtains the certificate within
 seconds.
 
 The GHCR image must be pullable: make the package public (GitHub → package
 settings → visibility) or `docker login ghcr.io` on the server with a
 read-only token.
 
-Then:
+Then check that no placeholder secret is left (the first command must print
+`0`), and only then install – PostgreSQL takes its password only when the
+database volume is first created:
 
 ```bash
-scripts/deploy.sh
-docker compose -f compose.prod.yaml exec web python manage.py createsuperuser
+grep -c change-me /etc/{{PROJECT_SLUG}}/env
+bash /root/{{PROJECT_SLUG}}/server/setup.sh     # accounts, files, jobs, containers
+sudo -u {{PROJECT_SLUG}}-run /usr/local/lib/{{PROJECT_SLUG}}/manage.sh createsuperuser
 ```
 
-Check `https://<domain>/`, log in to `/admin/`. Test email sending:
+The last step of `setup.sh` closes the ways the server came with and looks for
+others (`server/access/access.sh strip` and `audit`). It stops there, before taking
+anything away, until `linard` has logged in with the key and used `sudo` once: do
+that and run it again. Remove `/root/{{PROJECT_SLUG}}` afterwards: from then on the files
+come with section 5.
+
+Check `https://<domain>/`, log in to `/admin/`.
+
+Email (e.g. Hostpoint: `asmtp.mail.hostpoint.ch`, port 465 with SSL; user name =
+full mailbox address; sender = the same address). Do not repeat failed logins
+many times: providers block accounts or IPs. Test email sending:
 
 ```bash
-docker compose -f compose.prod.yaml exec -T web python manage.py sendtestemail <address>
+sudo -u {{PROJECT_SLUG}}-run /usr/local/lib/{{PROJECT_SLUG}}/manage.sh sendtestemail <address>
 ```
 
-### Changing `.env`
+### Changing the settings
 
-`docker compose up -d` does not notice changes inside `.env`. Recreate the
-affected containers:
+The settings in `/etc/{{PROJECT_SLUG}}/env` belong to the machine: the maintainer changes
+them as `linard` (`sudoedit /etc/{{PROJECT_SLUG}}/env`), or a script does through `pam`
+that holds no secret. Compose notices changed settings with the next deploy; at
+once with `{{PROJECT_SLUG}} update`.
+
+### New secrets
+
+`sudo /usr/local/lib/{{PROJECT_SLUG}}/renew-secrets.sh`, run by the maintainer in a
+terminal (`ssh -t`), makes a new `SECRET_KEY` and a new database password on the
+server itself and asks, without showing it, for the password of the mailbox, which
+it tries at the mail server first (Enter keeps the present one). If the site does
+not answer with the new secrets, the old ones come back. Everyone signs in again
+afterwards.
+
+## 4. The site: updates and fixed commands
+
+Updates of the site are **automatic** (ADR 0009): after a merge, CI pushes a new
+image (`latest` and `sha-<commit>`), and within a minute the job `auto-update.sh
+web` (section 6) notices it and runs `deploy.sh`. Nobody approves it. Check that
+the site runs the new commit:
 
 ```bash
-docker compose -f compose.prod.yaml up -d --force-recreate web    # Django settings
-docker compose -f compose.prod.yaml up -d --force-recreate caddy  # SITE_ADDRESS, ROBOTS_TAG
-```
-
-## 4. Deploying updates
-
-After a PR is merged, CI pushes a new image (`latest` and `sha-<commit>`).
-Wait until the CI run for the merge commit has pushed it
-(`gh run list --branch main --limit 1`), otherwise `latest` is still the
-previous build. Then:
-
-```bash
-ssh {{SSH_TARGET}} 'cd /srv/{{PROJECT_SLUG}} && scripts/deploy.sh'
 curl -s {{LIVE_URL}}/version   # {"commit": "<sha>", "short": "<sha7>"}
 ```
 
-The script pulls the repo and images, runs migrations, restarts the
-containers and removes old images. The commit is baked into the image by CI
-(`GIT_COMMIT` build arg → `APP_COMMIT`); locally built images report `dev`.
+The commit is baked into the image by CI (`GIT_COMMIT` build arg →
+`APP_COMMIT`); locally built images report `dev`.
 
-**Rollback** to an earlier build: set `IMAGE_TAG=sha-<commit>` in `.env` and
-run `scripts/deploy.sh` again (set it back to `latest` afterwards). Migrations
-are not rolled back automatically.
+`claude` runs these commands, exactly as they stand here, without any other
+argument (`server/sudo/commands`):
 
-## 5. Scheduled jobs
+| Command | What it does |
+|---|---|
+| `{{PROJECT_SLUG}} status` | one line of JSON: version, pinned build, running deploy or restore test, failed images, containers, installed state of `server/`, times and sizes of the dumps |
+| `{{PROJECT_SLUG}} update` | the newest version now; also ends a rollback |
+| `{{PROJECT_SLUG}} rollback` | the version that was live before; automatic updates of the site stop until `{{PROJECT_SLUG}} update` |
+| `{{PROJECT_SLUG}} restore-test` | section 7 |
+| `{{PROJECT_SLUG}} logs web`, `{{PROJECT_SLUG}} logs caddy`, `{{PROJECT_SLUG}} logs db` | the last 2000 lines |
 
-`crontab -e` as `deploy`:
+`deploy.sh`, which all of them use:
 
-```cron
-# Database dump before the UpCloud backup, nightly 02:00
-0 2 * * * cd /srv/{{PROJECT_SLUG}} && scripts/backup-db.sh
+1. remembers the image of every running container (local tags
+   `{{PROJECT_SLUG}}-previous:web`, `…:caddy`, `…:db`; list in `deploy-previous`),
+2. pulls all images, runs migrations and starts the containers that changed; it
+   never fetches anything for the machine,
+3. checks the site through Caddy on the server itself: `/version` must report
+   the commit of the new web image and the home page must answer (up to
+   60 s),
+4. on success notes the commit in `live` and removes old images; if a step after
+   the pull fails (database start, migration, container start, site check) it
+   **rolls back** (below).
+
+A lock makes sure only one deploy runs at a time.
+
+`auto-update.sh` decides like Compose whether an image is new: it compares
+the container label `com.docker.compose.image` with
+`docker image inspect --platform <os/arch> -f '{{.Id}}' <tag>`, i.e. the
+manifest for the server's platform. It does not compare image IDs. With the
+containerd image store (Docker 29) the ID is the digest of the
+multi-platform index, and a registry can republish the index without
+changing the image for this platform. Compose then keeps the container while
+the IDs differ forever.
+
+Log of the deploys, automatic ones (silent when nothing changed) and those of the
+fixed commands:
+
+```bash
+journalctl -t {{PROJECT_SLUG}}-update --since "1 week ago"
 ```
 
-Add project-specific jobs (e.g. deleting old form submissions) here and in
-`docs/STATUS.md`. After changing the time zone, `systemctl restart cron`.
-Schedule the UpCloud backup after the dump (ADR 0008).
+### Automatic rollback and alert mail
 
-## 6. Backups and restore
+If a deploy fails after the pull, `deploy.sh`:
 
-- `scripts/backup-db.sh` writes `backups/db-YYYY-MM-DD.dump`
-  (`pg_dump` custom format) and keeps 14 days (`KEEP_DAYS`).
-- Uploaded files live in the Docker volume `<project>_media`; the UpCloud
+- starts the remembered images again (exactly the state that ran before,
+  not another commit) and checks the site again,
+- writes the images that failed to `deploy-failed`; `auto-update.sh` does
+  not retry them, the next new image from CI is deployed normally,
+- mails `DEPLOY_ALERT_RECIPIENTS`, if the settings name any,
+  (`manage.py notify_deploy`, sent from the running web container):
+  - "Deploy fehlgeschlagen, alte Version wiederhergestellt": the old version
+    runs again, the site is up;
+  - "DRINGEND: Deploy fehlgeschlagen, Rollback hat nicht geklappt": the site
+    is still down, act now (`{{PROJECT_SLUG}} status`, `{{PROJECT_SLUG}} logs web`);
+  - "Deploy fehlgeschlagen: Image-Pull": nothing changed, `docker compose
+    pull` failed; the mail contains the last lines of the error message.
+
+  Network outages are mailed too. The same failure
+  is mailed only once; a successful deploy clears `deploy-failed` and the
+  mail marker `deploy-alert`. Not mailed: a failed pull in the check of
+  `auto-update.sh` itself (`compose pull --quiet web`, every minute) is only
+  logged (`auto-update: pull failed: …`), and the next run tries again.
+
+Limits: migrations are not rolled back (the old code then runs against the
+new schema; migrations should stay backwards compatible).
+
+After an automatic rollback: fix the cause in a PR; its new image is deployed
+automatically. To retry the same image, run `{{PROJECT_SLUG}} update` (it ignores
+`deploy-failed`).
+
+### Rollback by hand
+
+`{{PROJECT_SLUG}} rollback` goes back to the version that was live before this one: it pins
+the build `sha-<commit>` in the file `pin`, and automatic updates of the site stop
+until `{{PROJECT_SLUG}} update` takes the pin away. Migrations are not rolled back.
+
+### Small dependency updates
+
+Dependabot PRs that are *small updates* (CLAUDE.md, "Small dependency
+updates": patch or minor versions of the same major, only the files that
+belong to them, all checks green and not older than 24 hours) are merged
+without asking, by the maintainer's automatic update job or by Claude; a new
+version is proposed 3 days after its release (`cooldown` in
+`.github/dependabot.yml`; security updates at once). Before the merge
+`{{PROJECT_SLUG}} status` must show a newest backup of less than 24 hours, no running
+deploy or restore test and no pinned build. The merge is installed automatically
+as above; afterwards:
+
+1. `/version` shows the merge commit;
+2. the content of the site is there (the text the uptime check looks for);
+3. the log of `web` since the deploy has no new error (`Traceback`,
+   `ERROR`, `CRITICAL`, an answer 5xx).
+
+If `deploy.sh` rolled back by itself, the update counts as failed. If check 2 or
+3 fails, `{{PROJECT_SLUG}} rollback` starts the previous build. Either way the same version
+is not installed again and no further update is merged until the cause is solved:
+then fix forward or revert the update in a PR and run `{{PROJECT_SLUG}} update`.
+
+An update that changes `server/` (an image in `server/app/compose.yaml`) is merged
+the same way, but it is live only after a deploy of the machine (section 5); the
+job asks for it.
+
+**One-off steps after a deploy** (a command of `manage.py`, files for the media
+volume) are listed in the PR and in `docs/STATUS.md`. `claude` has no command for
+them: they run through `pam run {{PROJECT_SLUG}}` with the maintainer's approval, or by the
+maintainer: `sudo -u {{PROJECT_SLUG}}-run /usr/local/lib/{{PROJECT_SLUG}}/manage.sh <command>`.
+
+### Keeping images and the host up to date
+
+- **App image**: built by CI from `main` with every merge.
+- **`caddy:2.11`** and **`postgres:18`**: the daily run of `auto-update.sh`
+  pulls them, so Caddy 2.11.x patches and PostgreSQL 18.x minor updates
+  are applied automatically (PostgreSQL restarts for a few seconds).
+- **Host**: section 6.
+- **Dependabot PRs**: new minor/major versions arrive on Mondays; small updates
+  are merged without asking (above). PostgreSQL major upgrades need a dump and
+  restore (section 7) and are done deliberately.
+
+## 5. The machine: `pam deploy {{PROJECT_SLUG}}`
+
+Everything in `server/` is installed by `server/setup.sh`, which runs as root and
+only after the maintainer has approved it:
+
+```bash
+pam deploy {{PROJECT_SLUG}} --reason "what it is for and what it changes"   # main
+pam deploy {{PROJECT_SLUG}} <commit> --reason "..."                         # another commit, e.g. back
+```
+
+- Merging such a change to `main` does not install it. `{{PROJECT_SLUG}} status` shows the
+  installed state as `tree`; it must be the id of the folder on `main`:
+  `git rev-parse origin/main:server`.
+- `setup.sh` checks the Compose file and the Caddyfile before it changes anything,
+  installs what differs, starts the containers that changed and checks the site.
+  If the site does not answer, the files from before come back, and the deploy
+  fails. A second run changes nothing.
+- Single commands as root (packages, a look at a file): `pam run {{PROJECT_SLUG}}`.
+- The way back: `pam deploy {{PROJECT_SLUG}} <commit before>`.
+- Without `pam` the maintainer does the same as `linard` with `sudo`.
+
+**Rehearsal**: `tools/rehearsal/` starts a throwaway server in a container, with
+systemd and a Docker of its own; `setup.sh` there runs `server/` as it is in the
+working copy and measures how long the site is away, `try.sh` checks what `claude`
+may do and what not. Run it before every larger change of `server/`.
+
+The files that are the same on every web server of the maintainer (`setup.sh`,
+`access/`, `pam/`, the scripts in `app/`) are copies of a shared source and changed
+there first; what belongs to this site is in `server/site.sh`, `app/compose.yaml`,
+`app/Caddyfile`, `cron/`, `sudo/commands` and `ssh/01-only-these-users.conf`.
+
+## 6. Scheduled jobs
+
+`server/cron/{{PROJECT_SLUG}}`, installed as `/etc/cron.d/{{PROJECT_SLUG}}`, all as `{{PROJECT_SLUG}}-run`.
+Times: Europe/Zurich, the time zone of the server.
+
+| When | What | Log |
+|---|---|---|
+| every minute | `auto-update.sh web`: a new app image | `journalctl -t {{PROJECT_SLUG}}-update` |
+| 05:30 | `auto-update.sh`: all images, after a possible reboot | `journalctl -t {{PROJECT_SLUG}}-update` |
+| 02:00 | `backup.sh`: the dump, before the UpCloud backup (ADR 0008) | `journalctl -t {{PROJECT_SLUG}}-backup` |
+
+After changing the time zone, `systemctl restart cron`.
+
+Security updates install automatically (`unattended-upgrades`). When one
+needs a reboot (kernel), the server reboots at 04:30, after the nightly
+jobs; the containers come back by themselves (`restart: unless-stopped`,
+Docker enabled at boot). Set in
+`/etc/apt/apt.conf.d/52{{PROJECT_SLUG}}-reboot`:
+
+```
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "04:30";
+```
+
+## 7. Backups and restore
+
+- `backup.sh` writes `/var/lib/{{PROJECT_SLUG}}/backups/db-YYYY-MM-DD-HHMMSS.dump`
+  (`pg_dump` custom format) and keeps 14 days. Dumps with another name
+  (`pre-….dump`, made by hand before a big step) stay. Only the service account
+  reads them; their names, times and sizes are visible.
+- Uploaded files live in the Docker volume `{{PROJECT_SLUG}}_media`; the UpCloud
   backup of the disk covers them.
 
-Restore a dump into the running database:
+**Restore test** (changes nothing on the live site): `{{PROJECT_SLUG}} restore-test`.
+
+It restores the newest dump into a throwaway PostgreSQL container of the same
+image as the live database (no network, at most 256 MB of memory) and
+compares the rows of every table with the live database. Left out, because visits
+change them: `django_session` and the tables of `restore_skip` in `server/site.sh`.
+Uploaded files are not compared. The container and the temporary files are
+removed in every case, also after an error or a time limit. The last line must read
+`Restore matches the live database: yes` (exit code 0); differences are
+printed above it. Changes made since the dump show up as differences.
+
+Restore a dump into the running database, as the maintainer:
 
 ```bash
-docker compose -f compose.prod.yaml exec -T db \
-  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' \
-  < backups/db-YYYY-MM-DD.dump
+sudo -u {{PROJECT_SLUG}}-run bash -c '. /usr/local/lib/{{PROJECT_SLUG}}/common.sh
+  compose exec -T db sh -c "pg_restore -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" --clean --if-exists" \
+    < backups/db-YYYY-MM-DD-HHMMSS.dump'
 ```
 
-## 7. Logs and status
+## 8. Logs and status
 
-```bash
-docker compose -f compose.prod.yaml ps
-docker compose -f compose.prod.yaml logs --tail 100 web    # Django/Gunicorn
-docker compose -f compose.prod.yaml logs --tail 100 caddy  # access log, TLS
-```
+`{{PROJECT_SLUG}} status`, `{{PROJECT_SLUG}} logs web` (Django and Gunicorn), `{{PROJECT_SLUG}} logs caddy`
+(access log, TLS), `{{PROJECT_SLUG}} logs db`; the jobs and the system: `journalctl`.
 
-## 8. Go-live
+## 9. Go-live
 
 1. DNS: point the main domain (and e.g. `www`) to the server; remove old
    `AAAA` records that point elsewhere. Do not touch mail records. If the
@@ -219,7 +410,7 @@ docker compose -f compose.prod.yaml logs --tail 100 caddy  # access log, TLS
    the provider may reset the records.
 2. Wait until the authoritative name servers answer with the new IP (`dig`,
    see section 2).
-3. Update `.env` and deploy:
+3. The maintainer changes the settings (section 3) and applies them:
 
    ```
    SITE_ADDRESS=<domain>
@@ -230,7 +421,7 @@ docker compose -f compose.prod.yaml logs --tail 100 caddy  # access log, TLS
    ```
 
    ```bash
-   scripts/deploy.sh   # recreates web and caddy with the new .env
+   {{PROJECT_SLUG}} update
    ```
 
 4. Check: `https://<domain>/` (200, no `X-Robots-Tag: noindex`), redirects

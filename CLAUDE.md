@@ -79,33 +79,51 @@ Rationale lives in `docs/decisions/`. To deviate, write a new ADR first.
     is renamed in `.github/workflows/ci.yml`, update the ruleset as well.
   - Repository settings: **auto-merge is allowed** and **head branches are
     deleted automatically** after the merge.
-- **Merging – Claude merges its own PRs**, except in the cases below:
+- **Merging – Claude merges every PR itself** once CI is green:
   1. `gh pr merge <N> --squash --auto`. With green checks GitHub merges
      right away; otherwise the PR is queued and merges once the checks pass.
   2. Check the result with
      `gh pr view <N> --json state,mergedAt,autoMergeRequest`: `state` is
      `MERGED`, or `autoMergeRequest` is set (queued – wait with
      `gh pr checks <N> --watch`, then check again). Anything else means the
-     merge did not happen – report it, do not deploy.
-  3. Deploy (see below) and report the result.
-  - **Exceptions – the maintainer merges these PRs.** Open the PR, say in the
-    PR description and in the chat why it is an exception, and stop:
-    - the PR contains a **database migration** (any file in a `migrations/`
-      directory), or
-    - the PR changes the **server or the deployment**: `compose.prod.yaml`,
-      `Dockerfile`, `deploy/`, `scripts/`, `.github/workflows/`, new or
-      changed variables in `.env.example`, or anything that needs manual
-      steps on the server (`.env`, cron, packages).
+     merge did not happen – report it.
+  3. Check that it went live (see "Deploys are automatic") and report.
+  - Ask the maintainer once, early, only for what nobody has decided yet and what
+    is irreversible or a matter of trust: deleting data, costs, messages to third
+    parties, new rights, changes that weaken a control, check, alert or backup.
   - If the PR is already merged, say so and skip the merge command.
-- **Deploying** (after Claude's own merge, if the PR changes the app):
-  1. Wait until CI on `main` has pushed the image for the merge commit:
-     `gh run list --branch main --limit 1`, then `gh run watch <run-id>`.
-  2. `ssh {{SSH_TARGET}} 'cd /srv/{{PROJECT_SLUG}} && scripts/deploy.sh'`
-  3. `curl -s {{LIVE_URL}}/version` must show the merge commit;
-     `curl -s -o /dev/null -w "%{http_code}\n" {{LIVE_URL}}/` must be `200`.
-  - Docs- or CI-only changes need no deploy (the live commit then lags behind
-    `main`). If CI or the deploy fails, report it and stop – no retries that
-    change the server.
+- **Small dependency updates – merged without asking** (maintainer's
+  decision, 2026-12-30). A Dependabot PR is a *small update* when all of
+  these hold:
+  - opened by Dependabot and changed by no one else (every commit by
+    `dependabot[bot]`);
+  - only patch or minor versions within the same major version; Django only
+    within 5.2, no new Python minor version, no new PostgreSQL major version;
+  - only the files that belong to the update: `pyproject.toml` and
+    `uv.lock`, the `FROM` lines of the Dockerfiles, the `image:` lines of the
+    compose files, the version of an action (`uses:`) in the workflows;
+  - no migration, no new entry in `.trivyignore.yaml`, no other change to
+    scripts or workflows, no secrets;
+  - all checks green, not older than 24 hours, on the current `main`.
+
+  A small update is merged (squash) without asking – by the maintainer's
+  automatic update job or by Claude – and installed the normal way
+  (automatically within a minute after CI has pushed the image, see
+  "Deploys are automatic" below), only when the newest backup is less than 24 hours old and no
+  deploy or restore test is running. Afterwards the version (`/version`
+  shows the merge commit), the content of the site and the log (no new
+  errors) are checked. If a check fails, the previous version is started
+  again (`{{PROJECT_SLUG}} rollback`; automatic deploys stop until `{{PROJECT_SLUG}} update`, once the
+  cause is solved), the same version is not tried again and no further update
+  is installed until the cause is solved. Dependabot PRs do not update
+  `docs/STATUS.md`. Everything else – a new major version, red checks, any
+  other change – is no small update and goes the normal way ("Merging"). An update
+  of an image in `server/app/compose.yaml` is live only after `pam deploy {{PROJECT_SLUG}}`.
+- **Deploys are automatic** (ADR 0009): within about a minute after CI has pushed
+  the image for a merge commit, the server starts it. After a merge, check
+  `{{LIVE_URL}}/version`; if it still shows the old commit after
+  5 minutes, look at `{{PROJECT_SLUG}} status` and the log
+  (`journalctl -t {{PROJECT_SLUG}}-update`) and run `{{PROJECT_SLUG}} update`.
 - **Do not pipe `gh` output** through `tail`, `head`, `grep` or similar, and
   do not hide its stderr: errors and hints from `gh` must stay visible.
 - **Small steps.** Commit after every working step (tests green, Ruff clean).
@@ -120,14 +138,36 @@ Rationale lives in `docs/decisions/`. To deviate, write a new ADR first.
   fundamental decisions → new ADR in `docs/decisions/`.
 - **Every PR updates `docs/STATUS.md`**: at least "Last updated", plus what
   the PR changes (state, open issues, next steps). Work done directly on the
-  server (content, `.env`, deploys) is recorded there too, in the next PR.
+  server (content, settings) is recorded there too, in the next PR.
 - Open work is tracked as GitHub issues (labels `ops`, `content`, `bug`,
   `enhancement`); reference them in PRs (`Fixes #N`).
 
+## Code and machine (ADR 0009)
+
+- **Without approval:** the site. Merging to `main` deploys it; on the server
+  (`ssh {{PROJECT_SLUG}}`, user `claude`) the fixed commands `{{PROJECT_SLUG}} status`, `update`,
+  `rollback`, `restore-test` and `logs web|caddy|db`, and reading `journalctl`.
+- **With the maintainer's approval, each time:** the machine. Everything in
+  `server/` (Compose file, Caddyfile, scripts, jobs, SSH, accounts) comes to the
+  server only with `pam deploy {{PROJECT_SLUG}} --reason "..."` after the merge; packages,
+  settings and anything else as root with `pam run {{PROJECT_SLUG}}`. Never by hand.
+- A PR that changes `server/` is rehearsed first (`tools/rehearsal/`) and names the
+  way back. After the deploy, `tree` in `{{PROJECT_SLUG}} status` must be
+  `git rev-parse origin/main:server`.
+- Claude never uses the accounts `linard` and `{{PROJECT_SLUG}}-run` and never reads
+  `/etc/{{PROJECT_SLUG}}/env` or a dump, not even through an approved script. Giving `claude`
+  another command, a group, `sudo` or a container more rights is a new right: only
+  with the maintainer's yes.
+- If something goes wrong: first get the site back (`{{PROJECT_SLUG}} rollback`, or
+  `pam deploy {{PROJECT_SLUG}} <commit before>`), then look for the cause.
+- **If this repository is public:** no weaknesses, no addresses of private networks, no
+  reports and nothing about other machines of the maintainer in files, commits, PRs
+  and issues.
+
 ## Secrets
 
-- Secrets only in `.env` (never committed). The repo contains only
-  `.env.example` with placeholders and comments.
+- Secrets only in `.env`, on the server in `/etc/{{PROJECT_SLUG}}/env` (never
+  committed). The repo contains only `.env.example` with placeholders and comments.
 - Every new environment variable is documented in `.env.example` at the same time.
 - No passwords, tokens or personal data in code, tests, fixtures or docs.
 - Secrets are entered on the server by the maintainer, never passed through
@@ -170,5 +210,5 @@ uv run ruff format .
 
 - Inside the container use `python manage.py`, not `uv run` (the venv is
   at `/opt/venv` and on `PATH`; `uv run` would try to sync dev dependencies).
-- `compose.yaml` is the development setup; `compose.prod.yaml` is production
+- `compose.yaml` is the development setup; `server/app/compose.yaml` is production
   (Caddy + GHCR image, see `docs/deployment.md`).
