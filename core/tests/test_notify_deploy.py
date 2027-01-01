@@ -17,7 +17,8 @@ class NotifyDeployTests(SimpleTestCase):
         self.run_command("Deploy fehlgeschlagen", "Rollback auf abc123.\n")
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
-        self.assertEqual(message.subject, "[{{PROJECT_SHORT_NAME}}] Deploy fehlgeschlagen")
+        subject = "[{{PROJECT_SHORT_NAME}}] Deploy fehlgeschlagen"
+        self.assertEqual(message.subject, subject)
         self.assertEqual(message.body, "Rollback auf abc123.\n")
         self.assertEqual(message.to, ["admin@example.com"])
         self.assertEqual(message.from_email, "Website <mail@example.com>")
